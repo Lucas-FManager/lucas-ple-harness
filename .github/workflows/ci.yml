@@ -30,13 +30,13 @@ jobs:
       - name: Clone google-research/ple and validate submission.yaml
         run: |
           git clone --depth 1 https://github.com/google-research/ple.git /tmp/ple
-          PYTHONPATH=/tmp/ple uv run python -m kit validate .
-          PYTHONPATH=/tmp/ple uv run python -m kit models
+          uv run --project /tmp/ple --directory /tmp/ple python -m kit validate "$GITHUB_WORKSPACE"
+          uv run --project /tmp/ple --directory /tmp/ple python -m kit models
 
-      - name: Check Docker builder image compatibility (if Docker is available)
+      - name: Build harness Docker bundle via kit build (online Docker verification)
         run: |
           if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-            PYTHONPATH=/tmp/ple uv run python -m kit build . --no-cache || echo "Docker build check requires full kit runtime deps; skipping."
+            uv run --project /tmp/ple --directory /tmp/ple python -m kit build "$GITHUB_WORKSPACE"
           else
             echo "Docker daemon unavailable; skipping container build check."
           fi
