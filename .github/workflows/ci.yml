@@ -25,12 +25,11 @@ jobs:
         run: uv sync --frozen || uv sync
 
       - name: Run pytest suite
-        run: uv run pytest -v
+        run: uv run python -m pytest -v
 
       - name: Clone google-research/ple and validate submission.yaml
         run: |
           git clone --depth 1 https://github.com/google-research/ple.git /tmp/ple
-          uv pip install pyyaml
           PYTHONPATH=/tmp/ple uv run python -m kit validate .
           PYTHONPATH=/tmp/ple uv run python -m kit models
 
