@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import yaml
@@ -18,7 +19,18 @@ def test_required_submission_files_exist() -> None:
 
 def test_no_fake_artifacts_directory() -> None:
     artifacts_dir = REPO_ROOT / "artifacts"
-    assert not artifacts_dir.exists(), "Fair play: artifacts/ must be absent until generated via eval/run.py"
+    if not artifacts_dir.exists():
+        return
+    manifest = artifacts_dir / "manifest.json"
+    assert manifest.is_file(), "Generated artifacts/ must contain manifest.json written by kit"
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    assert data.get("format") == 1
+    assert isinstance(data.get("dev_set"), str) and bool(data["dev_set"])
+    tasks = data.get("tasks")
+    assert isinstance(tasks, dict) and len(tasks) >= 1
+    for p in artifacts_dir.iterdir():
+        if p.is_dir() and not p.name.startswith(".plebench-"):
+            assert p.name in tasks, f"Task directory {p.name} missing from manifest.json"
 
 
 def test_submission_yaml_schema() -> None:

@@ -7,12 +7,17 @@ on:
         description: "Comma-separated shard indices (1-8) or 'all'"
         required: false
         default: "all"
+      tasks:
+        description: "Optional comma-separated task IDs (runs 1 task per isolated runner)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
 
 jobs:
   eval-shard:
+    if: ${{ github.event.inputs.tasks == '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 350
     strategy:
@@ -41,18 +46,25 @@ jobs:
       - name: Check shard filter
         id: filter
         run: |
-          INPUT="${{ github.event.inputs.shards || 'all' }}"
-          if [ "$INPUT" = "all" ] || echo ",$INPUT," | grep -q ",${{ matrix.shard }},"; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          else
+          TASKS_RAW="${{ github.event.inputs.tasks || '' }}"
+          TASKS_IN="${TASKS_RAW// /}"
+          if [ -n "$TASKS_IN" ]; then
             echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            RAW="${{ github.event.inputs.shards || 'all' }}"
+            INPUT="${RAW// /}"
+            if [ "$INPUT" = "all" ] || echo ",$INPUT," | grep -q ",${{ matrix.shard }},"; then
+              echo "run=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "run=false" >> "$GITHUB_OUTPUT"
+            fi
           fi
 
       - name: Free runner disk space for Harbor Docker images
         if: steps.filter.outputs.run == 'true'
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /usr/local/graalvm || true
-          docker system prune -af || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /usr/local/graalvm /opt/hostedtoolcache/CodeQL /usr/local/share/powershell /usr/share/swift || true
+          docker system prune -af --volumes || true
           df -h
 
       - name: Checkout harness repository
@@ -91,170 +103,7 @@ jobs:
             echo "ERROR: HF_TOKEN secret is not configured." >&2
             exit 1
           fi
-          cat <<'EOF' > /tmp/ple_gemini_proxy.py
-          import asyncio
-          import json
-          import os
-          import random
-          import sys
-          import time
-          import aiohttp
-          from aiohttp import web
-
-          GEMINI_KEY = os.environ["GEMINI_API_KEY"].strip()
-          PROXY_KEY = os.environ.get("MODEL_PROXY_KEY", "ple-local-proxy")
-          UPSTREAM = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-          HARNESS_MODELS = [
-              "gemini-3-flash-preview",
-              "gemini-2.5-flash",
-              "gemini-3.1-flash-lite",
-          ]
-          JUDGE_MODELS = [
-              "gemini-3-flash-preview",
-              "gemini-2.5-flash",
-              "gemini-3.1-flash-lite",
-          ]
-          SKIP_SIG = {"google": {"thought_signature": "skip_thought_signature_validator"}}
-
-          def clean_messages(msgs, force_skip_sig=False):
-              out = []
-              for m in msgs or []:
-                  if not isinstance(m, dict):
-                      continue
-                  nm = {
-                      k: v
-                      for k, v in m.items()
-                      if k not in ("cache_control", "reasoning_content", "thinking_blocks")
-                  }
-                  c = nm.get("content")
-                  if isinstance(c, list):
-                      new_blocks = []
-                      all_text = True
-                      texts = []
-                      for b in c:
-                          if isinstance(b, dict):
-                              nb = {k: v for k, v in b.items() if k != "cache_control"}
-                              if nb.get("type") == "text":
-                                  texts.append(str(nb.get("text") or ""))
-                              else:
-                                  all_text = False
-                              new_blocks.append(nb)
-                          else:
-                              all_text = False
-                              new_blocks.append(b)
-                      nm["content"] = "\n".join(texts) if all_text else new_blocks
-                  if "tool_calls" in nm:
-                      raw_tcs = nm.get("tool_calls") or []
-                      if raw_tcs:
-                          fixed_tcs = []
-                          for tc in raw_tcs:
-                              if not isinstance(tc, dict):
-                                  continue
-                              ntc = dict(tc)
-                              sig = (((ntc.get("extra_content") or {}).get("google") or {}).get("thought_signature"))
-                              if force_skip_sig or not sig:
-                                  ntc["extra_content"] = {"google": {"thought_signature": "skip_thought_signature_validator"}}
-                              fixed_tcs.append(ntc)
-                          if fixed_tcs:
-                              nm["tool_calls"] = fixed_tcs
-                          else:
-                              nm.pop("tool_calls", None)
-                      else:
-                          nm.pop("tool_calls", None)
-                  out.append(nm)
-              return out
-
-          def build_payload(body, target_model, is_judge, force_skip_sig=False):
-              payload = {
-                  "model": target_model,
-                  "messages": clean_messages(body.get("messages"), force_skip_sig=force_skip_sig),
-                  "stream": bool(body.get("stream", False)),
-              }
-              if target_model.startswith(("gemini-3", "gemini-4")):
-                  payload["reasoning_effort"] = "low" if is_judge else "medium"
-              max_tok = body.get("max_completion_tokens") or body.get("max_tokens")
-              if isinstance(max_tok, int) and max_tok > 0:
-                  payload["max_tokens"] = min(max_tok, 65536)
-              if isinstance(body.get("tools"), list) and body["tools"]:
-                  payload["tools"] = body["tools"]
-                  if body.get("tool_choice") in ("auto", "none"):
-                      payload["tool_choice"] = body["tool_choice"]
-              return payload
-
-          async def handle_health(request):
-              return web.json_response({"status": "ok"})
-
-          async def handle_models(request):
-              return web.json_response({
-                  "object": "list",
-                  "data": [
-                      {"id": "claude-opus-5-5", "object": "model"},
-                      {"id": "claude-opus-5-5-judge", "object": "model"},
-                  ],
-              })
-
-          async def handle_chat(request):
-              body = await request.json()
-              req_model = str(body.get("model") or "")
-              is_judge = req_model.endswith("-judge")
-              models = JUDGE_MODELS if is_judge else HARNESS_MODELS
-              stream = bool(body.get("stream", False))
-              headers = {
-                  "Authorization": f"Bearer {GEMINI_KEY}",
-                  "Content-Type": "application/json",
-              }
-              timeout = aiohttp.ClientTimeout(total=600, sock_connect=30, sock_read=300)
-              async with aiohttp.ClientSession(timeout=timeout) as session:
-                  last_status = 502
-                  last_text = "Upstream failed"
-                  force_skip_sig = False
-                  for attempt in range(18):
-                      target = models[attempt % len(models)]
-                      payload = build_payload(body, target, is_judge, force_skip_sig=force_skip_sig)
-                      try:
-                          async with session.post(UPSTREAM, json=payload, headers=headers) as resp:
-                              print(f"[{time.strftime('%H:%M:%S')}] attempt={attempt} model={target} judge={is_judge} status={resp.status}", flush=True)
-                              if resp.status == 200:
-                                  if not stream:
-                                      data = await resp.read()
-                                      return web.Response(body=data, status=200, content_type="application/json")
-                                  out = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream"})
-                                  await out.prepare(request)
-                                  async for chunk in resp.content.iter_any():
-                                      if chunk:
-                                          await out.write(chunk)
-                                  await out.write_eof()
-                                  return out
-                              last_status = resp.status
-                              last_text = await resp.text()
-                              if resp.status == 400 and "thought_signature" in last_text and not force_skip_sig:
-                                  force_skip_sig = True
-                                  continue
-                              if resp.status in (404, 408, 429, 500, 502, 503, 504):
-                                  ra = resp.headers.get("Retry-After")
-                                  try:
-                                      delay = max(1.0, min(65.0, float(ra))) if ra else min(65.0, 4.0 * (1.45 ** min(attempt, 6)) + random.uniform(0.5, 3.5))
-                                  except ValueError:
-                                      delay = min(65.0, 4.0 * (1.45 ** min(attempt, 6)) + random.uniform(0.5, 3.5))
-                                  await asyncio.sleep(delay)
-                                  continue
-                              return web.Response(text=last_text, status=resp.status, content_type="application/json")
-                      except Exception as exc:
-                          last_text = str(exc)
-                          print(f"[{time.strftime('%H:%M:%S')}] attempt={attempt} model={target} exc={type(exc).__name__}", flush=True)
-                          await asyncio.sleep(min(30.0, 2.0 * (attempt + 1)))
-                  return web.Response(text=last_text, status=last_status, content_type="text/plain")
-
-          app = web.Application(client_max_size=32 * 1024 * 1024)
-          app.router.add_get("/health", handle_health)
-          app.router.add_get("/models", handle_models)
-          app.router.add_get("/v1/models", handle_models)
-          app.router.add_post("/chat/completions", handle_chat)
-          app.router.add_post("/v1/chat/completions", handle_chat)
-          web.run_app(app, host="0.0.0.0", port=4000, print=None)
-          EOF
-
-          /tmp/proxy_venv/bin/python /tmp/ple_gemini_proxy.py >/tmp/ple_proxy.log 2>&1 &
+          /tmp/proxy_venv/bin/python "$GITHUB_WORKSPACE/.github/scripts/ple_gemini_proxy.py" >/tmp/ple_proxy.log 2>&1 &
           PROXY_PID=$!
           trap "kill $PROXY_PID >/dev/null 2>&1 || true" EXIT
           sleep 2
@@ -297,8 +146,111 @@ jobs:
             /tmp/ple_proxy.log
           if-no-files-found: warn
 
+  plan-single-tasks:
+    if: ${{ github.event.inputs.tasks != '' }}
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.build.outputs.matrix }}
+      has_tasks: ${{ steps.build.outputs.has_tasks }}
+    steps:
+      - name: Build single-task matrix
+        id: build
+        env:
+          RAW_TASKS: ${{ github.event.inputs.tasks }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          tasks = [t.strip() for t in os.environ["RAW_TASKS"].split(",") if t.strip()]
+          matrix = {"include": [{"idx": i + 1, "task": t} for i, t in enumerate(tasks)]}
+          out = json.dumps(matrix)
+          has_tasks = "true" if tasks else "false"
+          print("matrix=", out, "has_tasks=", has_tasks)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"matrix={out}\n")
+              fh.write(f"has_tasks={has_tasks}\n")
+          PY
+
+  eval-single-task:
+    needs: plan-single-tasks
+    if: ${{ needs.plan-single-tasks.outputs.has_tasks == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix: ${{ fromJson(needs.plan-single-tasks.outputs.matrix) }}
+    steps:
+      - name: Free runner disk space for Harbor Docker image
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /usr/local/graalvm /opt/hostedtoolcache/CodeQL /usr/local/share/powershell /usr/share/swift || true
+          docker system prune -af --volumes || true
+          df -h
+
+      - name: Checkout harness repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Setup Python 3.12, Harbor, and google-research/ple
+        run: |
+          uv python install 3.12
+          uv tool install harbor==0.20.0 --with websockets
+          export PATH="$HOME/.local/bin:$PATH"
+          git clone --depth 1 https://github.com/google-research/ple.git /tmp/ple
+          uv sync --project /tmp/ple
+          uv venv --python 3.12 /tmp/proxy_venv
+          uv pip install --python /tmp/proxy_venv/bin/python aiohttp
+
+      - name: Start Gemini AI Studio proxy and run single PLE task
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_HUB_ENABLE_HF_TRANSFER: "0"
+        run: |
+          if [ -z "$GEMINI_API_KEY" ] || [ -z "$HF_TOKEN" ]; then
+            echo "ERROR: GEMINI_API_KEY or HF_TOKEN missing." >&2
+            exit 1
+          fi
+          /tmp/proxy_venv/bin/python "$GITHUB_WORKSPACE/.github/scripts/ple_gemini_proxy.py" >/tmp/ple_proxy.log 2>&1 &
+          PROXY_PID=$!
+          trap "kill $PROXY_PID >/dev/null 2>&1 || true" EXIT
+          sleep 2
+          DOCKER_HOST_IP=$(ip -4 addr show docker0 | awk '/inet / {print $2}' | cut -d/ -f1)
+          curl -sf "http://${DOCKER_HOST_IP}:4000/v1/models"
+          cat <<EOF > /tmp/local.env
+          MODEL_PROXY_URL=http://${DOCKER_HOST_IP}:4000
+          MODEL_PROXY_KEY=ple-local-proxy
+          HF_TOKEN=${HF_TOKEN}
+          EOF
+          export PATH="$HOME/.local/bin:$PATH"
+          echo "Running single task: ${{ matrix.task }}"
+          uv run --project /tmp/ple --directory /tmp/ple \
+            python eval/run.py "$GITHUB_WORKSPACE" \
+            --env-file /tmp/local.env \
+            --out /tmp/ple_run \
+            --tasks "${{ matrix.task }}" \
+            --trials 1 \
+            --no-export || true
+          ls -la /tmp/ple_run || true
+          cat /tmp/ple_run/results.json || true
+
+      - name: Upload single-task artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ple-shard-task-${{ matrix.idx }}
+          path: |
+            /tmp/ple_run/results.json
+            /tmp/ple_run/export.json
+            /tmp/ple_run/artifacts
+            /tmp/ple_proxy.log
+          if-no-files-found: warn
+
   merge-artifacts:
-    needs: eval-shard
+    needs: [eval-shard, eval-single-task]
     if: always()
     runs-on: ubuntu-latest
     steps:
