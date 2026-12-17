@@ -615,3 +615,63 @@ def test_cancel_grace_sends_done_and_chunked_write(tmp_path: Path) -> None:
                 pass
 
     asyncio.run(_run())
+
+
+def test_stream_chat_completion_preserves_extra_content_thought_signature() -> None:
+    """Gemini OpenAI-compat requires preserving tool_calls[].extra_content across turns."""
+    import openai
+
+    def handler(req: dict[str, Any], call_num: int) -> list[dict[str, Any]]:
+        if call_num == 0:
+            return [
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "role": "assistant",
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call_gem_1",
+                                        "type": "function",
+                                        "extra_content": {
+                                            "google": {"thought_signature": "sig_abc"}
+                                        },
+                                        "function": {"name": "ping", "arguments": '{"x":"ok"}'},
+                                    }
+                                ],
+                            },
+                            "finish_reason": None,
+                        }
+                    ]
+                },
+                {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+            ]
+        return [
+            {"choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}]}
+        ]
+
+    async def _run() -> None:
+        async with MockOpenAIServer(handler) as srv:
+            client = openai.AsyncOpenAI(
+                base_url=f"http://127.0.0.1:{srv.port}/v1",
+                api_key="test-key",
+            )
+            try:
+                turn, reason, _ = await harness.stream_chat_completion(
+                    client,
+                    {
+                        "model": "claude-opus-5-5",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "stream": True,
+                    },
+                )
+            finally:
+                await client.close()
+
+            assert reason == "tool_calls"
+            assert turn["tool_calls"][0]["extra_content"] == {
+                "google": {"thought_signature": "sig_abc"}
+            }
+
+    asyncio.run(_run())

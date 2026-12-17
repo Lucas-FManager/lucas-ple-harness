@@ -75,7 +75,7 @@ jobs:
           uv venv --python 3.12 /tmp/proxy_venv
           uv pip install --python /tmp/proxy_venv/bin/python aiohttp
 
-      - name: Start Gemini AI Studio OpenAI-compatible proxy outside workspace
+      - name: Start Gemini AI Studio proxy, pre-flight check, and run eval/run.py
         if: steps.filter.outputs.run == 'true'
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -83,6 +83,10 @@ jobs:
         run: |
           if [ -z "$GEMINI_API_KEY" ]; then
             echo "ERROR: GEMINI_API_KEY secret is not configured." >&2
+            exit 1
+          fi
+          if [ -z "$HF_TOKEN" ]; then
+            echo "ERROR: HF_TOKEN secret is not configured." >&2
             exit 1
           fi
           cat <<'EOF' > /tmp/ple_gemini_proxy.py
@@ -97,15 +101,31 @@ jobs:
           GEMINI_KEY = os.environ["GEMINI_API_KEY"].strip()
           PROXY_KEY = os.environ.get("MODEL_PROXY_KEY", "ple-local-proxy")
           UPSTREAM = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-          HARNESS_MODELS = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"]
-          JUDGE_MODELS = ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash"]
+          HARNESS_MODELS = [
+              "gemini-3-flash-preview",
+              "gemini-2.5-flash",
+              "gemini-3.8-flash",
+              "gemini-4-hydrogen",
+              "gemini-3.1-flash-lite",
+              "gemini-2.5-flash-lite",
+          ]
+          JUDGE_MODELS = [
+              "gemini-3-flash-preview",
+              "gemini-2.5-flash",
+              "gemini-3.8-flash",
+              "gemini-4-hydrogen",
+          ]
 
           def clean_messages(msgs):
               out = []
               for m in msgs or []:
                   if not isinstance(m, dict):
                       continue
-                  nm = {k: v for k, v in m.items() if k not in ("cache_control", "reasoning_content")}
+                  nm = {
+                      k: v
+                      for k, v in m.items()
+                      if k not in ("cache_control", "reasoning_content", "thinking_blocks")
+                  }
                   c = nm.get("content")
                   if isinstance(c, list):
                       new_blocks = []
@@ -123,17 +143,22 @@ jobs:
                               all_text = False
                               new_blocks.append(b)
                       nm["content"] = "\n".join(texts) if all_text else new_blocks
-                  if "tool_calls" in nm and not nm["tool_calls"]:
-                      nm.pop("tool_calls", None)
+                  if "tool_calls" in nm:
+                      if nm["tool_calls"]:
+                          nm["tool_calls"] = list(nm["tool_calls"])
+                      else:
+                          nm.pop("tool_calls", None)
                   out.append(nm)
               return out
 
-          def build_payload(body, target_model):
+          def build_payload(body, target_model, is_judge):
               payload = {
                   "model": target_model,
                   "messages": clean_messages(body.get("messages")),
                   "stream": bool(body.get("stream", False)),
               }
+              if target_model.startswith(("gemini-3", "gemini-4")):
+                  payload["reasoning_effort"] = "low" if is_judge else "medium"
               max_tok = body.get("max_completion_tokens") or body.get("max_tokens")
               if isinstance(max_tok, int) and max_tok > 0:
                   payload["max_tokens"] = min(max_tok, 65536)
@@ -158,7 +183,8 @@ jobs:
           async def handle_chat(request):
               body = await request.json()
               req_model = str(body.get("model") or "")
-              models = JUDGE_MODELS if req_model.endswith("-judge") else HARNESS_MODELS
+              is_judge = req_model.endswith("-judge")
+              models = JUDGE_MODELS if is_judge else HARNESS_MODELS
               stream = bool(body.get("stream", False))
               headers = {
                   "Authorization": f"Bearer {GEMINI_KEY}",
@@ -168,9 +194,9 @@ jobs:
               async with aiohttp.ClientSession(timeout=timeout) as session:
                   last_status = 502
                   last_text = "Upstream failed"
-                  for attempt in range(8):
+                  for attempt in range(10):
                       target = models[attempt % len(models)]
-                      payload = build_payload(body, target)
+                      payload = build_payload(body, target, is_judge)
                       try:
                           async with session.post(UPSTREAM, json=payload, headers=headers) as resp:
                               if resp.status == 200:
@@ -186,8 +212,8 @@ jobs:
                                   return out
                               last_status = resp.status
                               last_text = await resp.text()
-                              if resp.status in (429, 500, 502, 503, 504):
-                                  await asyncio.sleep(min(45.0, (2.0 ** min(attempt, 5)) + random.uniform(0.2, 1.5)))
+                              if resp.status in (404, 429, 500, 502, 503, 504):
+                                  await asyncio.sleep(min(45.0, (1.8 ** min(attempt, 5)) + random.uniform(0.2, 1.5)))
                                   continue
                               return web.Response(text=last_text, status=resp.status, content_type="application/json")
                       except Exception as exc:
@@ -204,20 +230,25 @@ jobs:
           web.run_app(app, host="0.0.0.0", port=4000, print=None)
           EOF
 
-          nohup /tmp/proxy_venv/bin/python /tmp/ple_gemini_proxy.py >/tmp/ple_proxy.log 2>&1 &
+          /tmp/proxy_venv/bin/python /tmp/ple_gemini_proxy.py >/tmp/ple_proxy.log 2>&1 &
+          PROXY_PID=$!
+          trap "kill $PROXY_PID >/dev/null 2>&1 || true" EXIT
           sleep 2
           DOCKER_HOST_IP=$(ip -4 addr show docker0 | awk '/inet / {print $2}' | cut -d/ -f1)
           echo "DOCKER_HOST_IP=$DOCKER_HOST_IP"
           curl -sf "http://${DOCKER_HOST_IP}:4000/v1/models"
+          echo ""
+          curl -sf -X POST "http://${DOCKER_HOST_IP}:4000/v1/chat/completions" \
+            -H "Authorization: Bearer ple-local-proxy" \
+            -H "Content-Type: application/json" \
+            -d '{"model":"claude-opus-5-5","messages":[{"role":"user","content":"Reply ok"}],"max_tokens":128,"stream":false}'
+          echo ""
           cat <<EOF > /tmp/local.env
           MODEL_PROXY_URL=http://${DOCKER_HOST_IP}:4000
           MODEL_PROXY_KEY=ple-local-proxy
           HF_TOKEN=${HF_TOKEN}
           EOF
 
-      - name: Run eval/run.py on shard tasks
-        if: steps.filter.outputs.run == 'true'
-        run: |
           export PATH="$HOME/.local/bin:$PATH"
           echo "Running tasks: ${{ matrix.tasks }}"
           uv run --project /tmp/ple --directory /tmp/ple \

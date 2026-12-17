@@ -493,8 +493,21 @@ async def stream_chat_completion(
             if isinstance(tc_id, str) and tc_id:
                 entry["id"] = tc_id
             tc_extra = getattr(tc, "model_extra", None)
-            if isinstance(tc_extra, dict) and tc_extra.get("thought_signature"):
-                entry["thought_signature"] = tc_extra["thought_signature"]
+            if isinstance(tc_extra, dict):
+                for ek in ("extra_content", "thought_signature", "provider_specific_fields"):
+                    ev = tc_extra.get(ek)
+                    if ev is None:
+                        continue
+                    if isinstance(ev, dict) and isinstance(entry.get(ek), dict):
+                        merged = dict(entry[ek])
+                        for sk, sv in ev.items():
+                            if isinstance(sv, dict) and isinstance(merged.get(sk), dict):
+                                merged[sk] = {**merged[sk], **sv}
+                            else:
+                                merged[sk] = sv
+                        entry[ek] = merged
+                    else:
+                        entry[ek] = ev
             fn = getattr(tc, "function", None)
             if fn is not None:
                 fname = getattr(fn, "name", None)
