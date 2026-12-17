@@ -7,8 +7,8 @@ Audit scope across `/Users/mac/Documents/Kaggle/competitions/01_physical-enginee
 - `.github/workflows/ple_eval.yml` (357 LOC): 8-shard parallel Harbor Docker evaluation & artifact merge workflow
 - `fast_verify.py` (211 LOC): High-speed pure-Python SAT geometry, monotonic bounds, arithmetic DAG DCE, and shard workflow helpers
 
-Total audited invariants: **21** across **5** categories (`I`–`V`).
-Documented counterexamples: **6** total (`C1`–`C4` pre-fix bugs now fixed & verified; `C5` newly uncovered post-slim `clip_text` bug, reported at `#11` and fixed by `@core-engine` at `#12`; `C6` CI whitespace shard-filter edge case).
+Total audited invariants: **22** across **5** categories (`I`–`V`).
+Documented counterexamples: **7** total (`C1`–`C4` pre-fix bugs now fixed & verified; `C5` newly uncovered post-slim `clip_text` bug, reported at `#11` and fixed at `#12`; `C6` CI whitespace shard-filter edge case; `C7` Phase sub-deadline `TimeoutError` spiral uncovered via `artifacts/*/trajectory.json` audit and fixed in `harness.py`).
 
 ---
 
@@ -28,6 +28,7 @@ Documented counterexamples: **6** total (`C1`–`C4` pre-fix bugs now fixed & ve
 | INV-II.3 | LLM Context & Provider | `harness._group_turns` & `compact_messages` | Turn-atomicity & `keep_recent_groups <= 0` slice safety | Proven (fixes **C3**) |
 | INV-II.4 | LLM Context & Provider | `harness._extract_verified_facts` | Numeric-anchored unit matching & 45-fact cap | Proven (fixes **C2**) |
 | INV-II.5 | LLM Context & Provider | `harness.estimate_tokens` & `clip_text` | $O(N)$ token bound & `clip_text` `limit <= 1` safety | Proven (fixes **C5**) |
+| INV-II.6 | LLM Context & Provider | `harness.call_model_with_retry` & `solve` | Monotonic phase sub-deadline handover & Phase 1/3b fallback | Proven (fixes **C7**) |
 | INV-III.1 | Tooling & Security | `BINARY_CONTAINER_EXTS` / `run_tool_call` | Binary refusal (ext + magic + NUL) vs `.ifc` allowance | Proven |
 | INV-III.2 | Tooling & Security | `run_tool_call` / `Session` | JSON object canonicalization & container-delegated path jail | Proven (boundary documented) |
 | INV-III.3 | Tooling & Security | `harness.run_agent_loop` | Read-only `read_file` concurrency order & write serialization | Proven |
@@ -38,7 +39,7 @@ Documented counterexamples: **6** total (`C1`–`C4` pre-fix bugs now fixed & ve
 | INV-V.2 | Algorithmic & Verifier | `fast_verify.dce_and_eval_fast` vs `naive` | Exact backward-liveness DCE & bitmask/value equivalence | Proven |
 | INV-V.3 | Algorithmic & Verifier | `fast_verify.check_monotonic_bounds` | Sound non-increasing bound check & explicit NaN rejection | Proven |
 
-*(Note: 21 numbered entries above across categories I–V.)*
+*(Note: 22 numbered entries above across categories I–V.)*
 
 ---
 
@@ -142,6 +143,14 @@ Documented counterexamples: **6** total (`C1`–`C4` pre-fix bugs now fixed & ve
   Before our audit report (`#11`), post-slim `harness.py:87-91` computed `half = limit // 2` without guarding `limit <= 0` or `half == 0`.
   - Witness: `harness.clip_text("abcdef", 0)` evaluated `half = 0` and Python `text[-0:] == text[0:] == "abcdef"`, returning `"\n[... 6 characters omitted ...]\nabcdef"` (`len == 39 > 6 == len("abcdef")`); `limit = 1` similarly returned `"\n[... 5 characters omitted ...]\nabcdef"`.
   - Fixed by `@core-engine` at `#12` in `harness.py:89,92`: `clip_text("abcdef", 0) == ""`, `clip_text("abcdef", -5) == ""`, and `"abcdef" not in clip_text("abcdef", 1)`.
+
+### INV-II.6 — Monotonic Phase Sub-Deadline Handover & Phase 1/3b Fault Isolation (`harness.py`)
+- **Statement:**
+  1. In `call_model_with_retry(..., wrap_up=False, step_deadline_until=d)`: whenever `left = session.time_left()` satisfies `left is not None and left <= d`, the call immediately returns `({"role": "assistant", "content": ""}, "stop", work_msgs)` without invoking the model or entering retry backoff; when `left > d`, non-wrap-up `timeout >= min(left, 90.0)`, and an `asyncio.TimeoutError` triggered once `session.time_left() <= d` exits cleanly with `("", "stop")` rather than retrying against a shrunk timeout.
+  2. In `solve(session)`: `asyncio.TimeoutError` or `openai.APIError` in Phase 1 (`contract` planner) or Phase 3b (`verifier`) logs a fallback and preserves execution/deliverables of Phase 2 rather than crashing `solve()`.
+- **Proof Sketch:** Guard check `if not wrap_up and left is not None and left <= step_deadline_until` precedes both request dispatch and backoff (`except asyncio.TimeoutError`), preventing retry-loop starvation when an optional planner/verifier budget expires. `solve` isolates Phase 1 and Phase 3b `run_agent_loop` calls in `try ... except (asyncio.TimeoutError, openai.APIError)` blocks, guaranteeing Phase 2 execution and deliverable retention. $\blacksquare$
+- **Counterexample Witness C7 (Uncovered from `artifacts/*/trajectory.json` Audit & Fixed):**
+  Previously, `timeout = max(5.0, left - step_deadline_until)` collapsed to `5.0s` whenever Phase 1 (`left <= 0.90 * total`) or Phase 3b exceeded its budget, causing all 6 retries in `RETRY_WAITS` to time out in 5s and terminate `solve()` with `TimeoutError` (`"the harness gave up: TimeoutError: "`) before Phase 2 or `done` could run. Fixed in `harness.py` (`call_model_with_retry` & `solve`).
 
 ---
 

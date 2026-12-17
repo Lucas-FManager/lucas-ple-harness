@@ -27,10 +27,11 @@ jobs:
       - name: Run pytest suite
         run: uv run python -m pytest -v
 
-      - name: Clone google-research/ple and validate submission.yaml
+      - name: Clone google-research/ple and validate submission.yaml + artifacts
         run: |
           git clone --depth 1 https://github.com/google-research/ple.git /tmp/ple
           uv run --project /tmp/ple --directory /tmp/ple python -m kit validate "$GITHUB_WORKSPACE"
+          uv run --project /tmp/ple --directory /tmp/ple python -m kit artifacts "$GITHUB_WORKSPACE"
           uv run --project /tmp/ple --directory /tmp/ple python -m kit models
 
       - name: Build harness Docker bundle via kit build (online Docker verification)

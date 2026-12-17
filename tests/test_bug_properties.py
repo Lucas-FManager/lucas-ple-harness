@@ -585,3 +585,57 @@ def test_prop_bug12_santa_dce_equivalence_and_monotonic_bounds(
     expected_mono = all(bounds[i] + tol >= bounds[i + 1] for i in range(len(bounds) - 1))
     assert fast_verify.check_monotonic_bounds(bounds, tol=tol) is expected_mono
     assert fast_verify.check_monotonic_bounds([*bounds, float("nan")], tol=tol) is False
+
+
+# ---------------------------------------------------------------------------
+# Bug 13 (C7): Phase sub-deadline expiry must never spiral into 5s TimeoutError
+# ---------------------------------------------------------------------------
+@given(
+    total=st.floats(min_value=100.0, max_value=21600.0, allow_nan=False, allow_infinity=False),
+    plan_share=st.floats(min_value=0.05, max_value=0.35, allow_nan=False, allow_infinity=False),
+    overshoot=st.floats(min_value=0.0, max_value=200.0, allow_nan=False, allow_infinity=False),
+)
+@settings(max_examples=80)
+def test_bug13_phase_subdeadline_never_spirals_into_timeout_error(
+    total: float,
+    plan_share: float,
+    overshoot: float,
+) -> None:
+    step_deadline_until = total * (1.0 - plan_share)
+    left = max(0.0, step_deadline_until - overshoot)
+    calls = {"n": 0}
+
+    class _FakeSess:
+        def time_left(self) -> float:
+            return left
+
+        async def log(self, _text: str) -> None:
+            return None
+
+        async def usage(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+    class _NeverCreate:
+        class chat:
+            class completions:
+                @staticmethod
+                async def create(**_kwargs: Any) -> Any:
+                    calls["n"] += 1
+                    raise AssertionError("Model must not be called once phase sub-deadline expired")
+
+    msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+    turn, reason, out_msgs = asyncio.run(
+        harness.call_model_with_retry(
+            _NeverCreate(),  # type: ignore[arg-type]
+            _FakeSess(),  # type: ignore[arg-type]
+            msgs,
+            harness.BASE_TOOLS,
+            model_name="claude-opus-5-5",
+            wrap_up=False,
+            step_deadline_until=step_deadline_until,
+        )
+    )
+    assert calls["n"] == 0
+    assert turn == {"role": "assistant", "content": ""}
+    assert reason == "stop"
+    assert out_msgs == msgs

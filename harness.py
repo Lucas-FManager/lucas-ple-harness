@@ -240,7 +240,9 @@ async def call_model_with_retry(
 
     while True:
         left = session.time_left()
-        timeout = None if left is None else (min(WRAP_UP_SEC, max(5.0, left)) if wrap_up else max(5.0, left - step_deadline_until))
+        if not wrap_up and left is not None and left <= step_deadline_until:
+            return {"role": "assistant", "content": ""}, "stop", work_msgs
+        timeout = None if left is None else (min(WRAP_UP_SEC, max(5.0, left)) if wrap_up else min(left, max(90.0, left - step_deadline_until)))
         raw_kwargs: dict[str, Any] = {
             "model": model_name, "messages": mark_claude_cache_breakpoints(work_msgs, model_name), "tools": tools,
             "tool_choice": "none" if wrap_up else "auto", "stream": True, token_param: max_tokens,
@@ -253,7 +255,8 @@ async def call_model_with_retry(
                 await session.usage(model_name, input_tokens=usage["input_tokens"], output_tokens=usage["output_tokens"], cache_read_tokens=usage["cache_read_tokens"])
             return turn, finish_reason, work_msgs
         except asyncio.TimeoutError:
-            if wrap_up: return {"role": "assistant", "content": ""}, "stop", work_msgs
+            if wrap_up or ((la := session.time_left()) is not None and la <= step_deadline_until):
+                return {"role": "assistant", "content": ""}, "stop", work_msgs
             await _backoff(left, "Model stream timed out", 0.0)
         except (StreamIncompleteError, openai.APIConnectionError, openai.APITimeoutError) as exc:
             await _backoff(left, f"Stream/connection interrupted ({str(exc)[:180]}); discarding partial turn", 2.0)
@@ -449,8 +452,11 @@ async def solve(session: taskbridge.Session) -> str:
     recon_brief, mcp_clients, candidates = await phase1_recon_and_mcp(session)
     has_mcp, sys_msg, contract = bool(mcp_clients), {"role": "system", "content": SYSTEM_CONTRACT.format(workdir=session.workdir)}, ""
     if is_full_task:
-        contract = await run_agent_loop(client, session, [sys_msg, {"role": "user", "content": f"{session.instruction}\n\n{recon_brief}\n\n{PLANNER_PROMPT}"}], select_tools(has_mcp=has_mcp, read_only=True), mcp_clients, model_name=model_name, until=until_share(1.0 - PLAN_SHARE), final=False)
-        await session.log(f"Phase 1 contract locked ({len(contract)} chars)")
+        try:
+            contract = await run_agent_loop(client, session, [sys_msg, {"role": "user", "content": f"{session.instruction}\n\n{recon_brief}\n\n{PLANNER_PROMPT}"}], select_tools(has_mcp=has_mcp, read_only=True), mcp_clients, model_name=model_name, until=until_share(1.0 - PLAN_SHARE), final=False)
+            await session.log(f"Phase 1 contract locked ({len(contract)} chars)")
+        except (asyncio.TimeoutError, openai.APIError) as exc:
+            await session.log(f"Phase 1 contract fallback: {exc}")
     solver_msgs = [sys_msg, {"role": "user", "content": f"{session.instruction}\n\n{recon_brief}" + (f"\n## Phase 1 Deliverable & Constraint Contract\n{contract}" if contract else "")}]
     summary = await run_agent_loop(client, session, solver_msgs, select_tools(has_mcp=has_mcp, read_only=False), mcp_clients, model_name=model_name, until=until_share(GATE_SHARE) if is_full_task else taskbridge.time_share(total, 30.0, fraction=0.15), final=True)
     wrap_margin = taskbridge.time_share(total, WRAP_UP_SEC, fraction=0.10)
@@ -459,8 +465,12 @@ async def solve(session: taskbridge.Session) -> str:
         await session.log(f"Phase 3a deterministic gate round={round_idx} hard_ok={hard_ok}")
         verdict = "PASS"
         if is_full_task and has_time_for(wrap_margin):
-            verdict = await run_agent_loop(client, session, [sys_msg, {"role": "user", "content": f"## Task Instruction\n{session.instruction}\n\n## Phase 1 Contract\n{contract or recon_brief}\n\n## Automated Deliverable Audit\n```json\n{clip_text(audit_report, 8000)}\n```\n\n## Solver Summary\n{summary}\n\n{VERIFIER_PROMPT}"}], select_tools(has_mcp=has_mcp, read_only=True), mcp_clients, model_name=model_name, until=wrap_margin, final=False)
-            await session.log(f"Phase 3b verifier verdict: {verdict[:400]}")
+            try:
+                verdict = await run_agent_loop(client, session, [sys_msg, {"role": "user", "content": f"## Task Instruction\n{session.instruction}\n\n## Phase 1 Contract\n{contract or recon_brief}\n\n## Automated Deliverable Audit\n```json\n{clip_text(audit_report, 8000)}\n```\n\n## Solver Summary\n{summary}\n\n{VERIFIER_PROMPT}"}], select_tools(has_mcp=has_mcp, read_only=True), mcp_clients, model_name=model_name, until=wrap_margin, final=False)
+                await session.log(f"Phase 3b verifier verdict: {verdict[:400]}")
+            except (asyncio.TimeoutError, openai.APIError) as exc:
+                await session.log(f"Phase 3b verifier fallback: {exc}")
+                verdict = "PASS" if hard_ok else f"Deterministic deliverable audit failed:\n{audit_report}"
         elif not hard_ok:
             verdict = f"Deterministic deliverable audit failed:\n{audit_report}"
         if (hard_ok and verdict.strip("*_. \r\n\t").upper() in ("", "PASS")) or not has_time_for(wrap_margin): break

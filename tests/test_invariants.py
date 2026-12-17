@@ -542,3 +542,53 @@ def test_inv_v3_check_monotonic_bounds_soundness() -> None:
     assert fast_verify.check_monotonic_bounds([3.0, 3.05], tol=0.1) is True
     assert fast_verify.check_monotonic_bounds([float("nan")]) is False
     assert fast_verify.check_monotonic_bounds([2.0, float("nan"), 1.0]) is False
+
+
+def test_inv_ii6_c7_phase_subdeadline_and_solve_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """INV-II.6 + C7: Expired phase sub-deadline exits cleanly and Phase 1/3b errors isolate Phase 2."""
+    import openai
+
+    class _Sess:
+        instruction = "Build widget"
+        workdir = "/app"
+        mcp_servers: list[dict[str, Any]] = []
+        final_message = ""
+        logs: list[str] = []
+
+        def time_left(self) -> float:
+            return 1000.0
+
+        async def log(self, text: str) -> None:
+            self.logs.append(text)
+
+        async def usage(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+    async def _fake_recon(_s: Any) -> tuple[str, dict[str, Any], list[str]]:
+        return "recon", {}, []
+
+    async def _fake_gate(_s: Any, _c: list[str]) -> tuple[bool, str]:
+        return True, '{"hard_ok": true}'
+
+    phase_calls: list[bool] = []
+
+    async def _fake_loop(_c: Any, _s: Any, _m: Any, _t: Any, _mc: Any, *, model_name: str, until: float, final: bool = False) -> str:
+        phase_calls.append(final)
+        if not final:
+            raise asyncio.TimeoutError("sub-deadline expired")
+        _s.final_message = "phase2 deliverable summary"
+        return "phase2 deliverable summary"
+
+    monkeypatch.setattr(harness, "get_model_name", lambda: "claude-opus-5-5")
+    monkeypatch.setattr(harness, "build_openai_client", lambda: object())
+    monkeypatch.setattr(harness, "phase1_recon_and_mcp", _fake_recon)
+    monkeypatch.setattr(harness, "run_deterministic_gate", _fake_gate)
+    monkeypatch.setattr(harness, "run_agent_loop", _fake_loop)
+    monkeypatch.setattr(openai, "APIError", openai.APIError)
+
+    sess = _Sess()
+    out = asyncio.run(harness.solve(sess))  # type: ignore[arg-type]
+    assert out == "phase2 deliverable summary"
+    assert phase_calls == [False, True, False]
+    assert any("Phase 1 contract fallback" in x for x in sess.logs)
+    assert any("Phase 3b verifier fallback" in x for x in sess.logs)
