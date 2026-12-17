@@ -1,0 +1,301 @@
+name: PE-Exam 29-Task Dev Eval & Artifacts Export
+
+on:
+  workflow_dispatch:
+    inputs:
+      shards:
+        description: "Comma-separated shard indices (1-8) or 'all'"
+        required: false
+        default: "all"
+
+permissions:
+  contents: write
+
+jobs:
+  eval-shard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: 1
+            tasks: "wind-diaphragm-shear,seismic-diaphragm-shear,roof-deck-design,lv-cable-sizing"
+          - shard: 2
+            tasks: "data-center-site-model,data-hall-device-takeoff,mv-conveyance-study,heat-rejection-life-cycle-cost"
+          - shard: 3
+            tasks: "cooling-water-flush-plan,division-26-specifications,frame-extension-method,foundation-strategy"
+          - shard: 4
+            tasks: "data-hall-mep-routing,data-hall-mep-routing-offset,eor-review-corrections"
+          - shard: 5
+            tasks: "engineers-estimate-check,footing-settlement-verification,fill-compaction-acceptance,shoring-design-verification"
+          - shard: 6
+            tasks: "emergency-spillway-check,landscape-sheet-revision,fire-test-validation-memo,fire-solve-convergence"
+          - shard: 7
+            tasks: "les-mesh-resolution,solar-supplemental-review,solar-witness-test-package"
+          - shard: 8
+            tasks: "pre-application-capacity-response,permission-to-operate-memo,backfeed-energization-reply"
+
+    steps:
+      - name: Check shard filter
+        id: filter
+        run: |
+          INPUT="${{ github.event.inputs.shards || 'all' }}"
+          if [ "$INPUT" = "all" ] || echo ",$INPUT," | grep -q ",${{ matrix.shard }},"; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Free runner disk space for Harbor Docker images
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /usr/local/graalvm || true
+          docker system prune -af || true
+          df -h
+
+      - name: Checkout harness repository
+        if: steps.filter.outputs.run == 'true'
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        if: steps.filter.outputs.run == 'true'
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Setup Python 3.12, Harbor, and google-research/ple
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          uv python install 3.12
+          uv tool install harbor==0.20.0 --with websockets
+          export PATH="$HOME/.local/bin:$PATH"
+          git clone --depth 1 https://github.com/google-research/ple.git /tmp/ple
+          uv sync --project /tmp/ple
+          uv venv --python 3.12 /tmp/proxy_venv
+          uv pip install --python /tmp/proxy_venv/bin/python aiohttp
+
+      - name: Start Gemini AI Studio OpenAI-compatible proxy outside workspace
+        if: steps.filter.outputs.run == 'true'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          if [ -z "$GEMINI_API_KEY" ]; then
+            echo "ERROR: GEMINI_API_KEY secret is not configured." >&2
+            exit 1
+          fi
+          cat <<'EOF' > /tmp/ple_gemini_proxy.py
+          import asyncio
+          import json
+          import os
+          import random
+          import sys
+          import aiohttp
+          from aiohttp import web
+
+          GEMINI_KEY = os.environ["GEMINI_API_KEY"].strip()
+          PROXY_KEY = os.environ.get("MODEL_PROXY_KEY", "ple-local-proxy")
+          UPSTREAM = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+          HARNESS_MODELS = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"]
+          JUDGE_MODELS = ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash"]
+
+          def clean_messages(msgs):
+              out = []
+              for m in msgs or []:
+                  if not isinstance(m, dict):
+                      continue
+                  nm = {k: v for k, v in m.items() if k not in ("cache_control", "reasoning_content")}
+                  c = nm.get("content")
+                  if isinstance(c, list):
+                      new_blocks = []
+                      all_text = True
+                      texts = []
+                      for b in c:
+                          if isinstance(b, dict):
+                              nb = {k: v for k, v in b.items() if k != "cache_control"}
+                              if nb.get("type") == "text":
+                                  texts.append(str(nb.get("text") or ""))
+                              else:
+                                  all_text = False
+                              new_blocks.append(nb)
+                          else:
+                              all_text = False
+                              new_blocks.append(b)
+                      nm["content"] = "\n".join(texts) if all_text else new_blocks
+                  if "tool_calls" in nm and not nm["tool_calls"]:
+                      nm.pop("tool_calls", None)
+                  out.append(nm)
+              return out
+
+          def build_payload(body, target_model):
+              payload = {
+                  "model": target_model,
+                  "messages": clean_messages(body.get("messages")),
+                  "stream": bool(body.get("stream", False)),
+              }
+              max_tok = body.get("max_completion_tokens") or body.get("max_tokens")
+              if isinstance(max_tok, int) and max_tok > 0:
+                  payload["max_tokens"] = min(max_tok, 65536)
+              if isinstance(body.get("tools"), list) and body["tools"]:
+                  payload["tools"] = body["tools"]
+                  if body.get("tool_choice") in ("auto", "none"):
+                      payload["tool_choice"] = body["tool_choice"]
+              return payload
+
+          async def handle_health(request):
+              return web.json_response({"status": "ok"})
+
+          async def handle_models(request):
+              return web.json_response({
+                  "object": "list",
+                  "data": [
+                      {"id": "claude-opus-5-5", "object": "model"},
+                      {"id": "claude-opus-5-5-judge", "object": "model"},
+                  ],
+              })
+
+          async def handle_chat(request):
+              body = await request.json()
+              req_model = str(body.get("model") or "")
+              models = JUDGE_MODELS if req_model.endswith("-judge") else HARNESS_MODELS
+              stream = bool(body.get("stream", False))
+              headers = {
+                  "Authorization": f"Bearer {GEMINI_KEY}",
+                  "Content-Type": "application/json",
+              }
+              timeout = aiohttp.ClientTimeout(total=600, sock_connect=30, sock_read=300)
+              async with aiohttp.ClientSession(timeout=timeout) as session:
+                  last_status = 502
+                  last_text = "Upstream failed"
+                  for attempt in range(8):
+                      target = models[attempt % len(models)]
+                      payload = build_payload(body, target)
+                      try:
+                          async with session.post(UPSTREAM, json=payload, headers=headers) as resp:
+                              if resp.status == 200:
+                                  if not stream:
+                                      data = await resp.read()
+                                      return web.Response(body=data, status=200, content_type="application/json")
+                                  out = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream"})
+                                  await out.prepare(request)
+                                  async for chunk in resp.content.iter_any():
+                                      if chunk:
+                                          await out.write(chunk)
+                                  await out.write_eof()
+                                  return out
+                              last_status = resp.status
+                              last_text = await resp.text()
+                              if resp.status in (429, 500, 502, 503, 504):
+                                  await asyncio.sleep(min(45.0, (2.0 ** min(attempt, 5)) + random.uniform(0.2, 1.5)))
+                                  continue
+                              return web.Response(text=last_text, status=resp.status, content_type="application/json")
+                      except Exception as exc:
+                          last_text = str(exc)
+                          await asyncio.sleep(min(30.0, 2.0 * (attempt + 1)))
+                  return web.Response(text=last_text, status=last_status, content_type="text/plain")
+
+          app = web.Application(client_max_size=32 * 1024 * 1024)
+          app.router.add_get("/health", handle_health)
+          app.router.add_get("/models", handle_models)
+          app.router.add_get("/v1/models", handle_models)
+          app.router.add_post("/chat/completions", handle_chat)
+          app.router.add_post("/v1/chat/completions", handle_chat)
+          web.run_app(app, host="0.0.0.0", port=4000, print=None)
+          EOF
+
+          nohup /tmp/proxy_venv/bin/python /tmp/ple_gemini_proxy.py >/tmp/ple_proxy.log 2>&1 &
+          sleep 2
+          DOCKER_HOST_IP=$(ip -4 addr show docker0 | awk '/inet / {print $2}' | cut -d/ -f1)
+          echo "DOCKER_HOST_IP=$DOCKER_HOST_IP"
+          curl -sf "http://${DOCKER_HOST_IP}:4000/v1/models"
+          cat <<EOF > /tmp/local.env
+          MODEL_PROXY_URL=http://${DOCKER_HOST_IP}:4000
+          MODEL_PROXY_KEY=ple-local-proxy
+          HF_TOKEN=${HF_TOKEN}
+          EOF
+
+      - name: Run eval/run.py on shard tasks
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          echo "Running tasks: ${{ matrix.tasks }}"
+          uv run --project /tmp/ple --directory /tmp/ple \
+            python eval/run.py "$GITHUB_WORKSPACE" \
+            --env-file /tmp/local.env \
+            --out /tmp/ple_run \
+            --tasks "${{ matrix.tasks }}" \
+            --trials 1 \
+            --no-export || true
+          ls -la /tmp/ple_run || true
+          cat /tmp/ple_run/results.json || true
+
+      - name: Upload shard artifacts
+        if: steps.filter.outputs.run == 'true' && always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ple-shard-${{ matrix.shard }}
+          path: |
+            /tmp/ple_run/results.json
+            /tmp/ple_run/export.json
+            /tmp/ple_run/artifacts
+            /tmp/ple_proxy.log
+          if-no-files-found: warn
+
+  merge-artifacts:
+    needs: eval-shard
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout harness repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download all shard artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/shards
+          pattern: ple-shard-*
+          merge-multiple: false
+
+      - name: Install uv and clone ple
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Merge shard artifacts using kit artifacts --from
+        run: |
+          uv python install 3.12
+          git clone --depth 1 https://github.com/google-research/ple.git /tmp/ple
+          uv sync --project /tmp/ple
+          IMPORTED=0
+          for d in /tmp/shards/ple-shard-*; do
+            if [ -f "$d/artifacts/manifest.json" ]; then
+              echo "Importing $d ..."
+              uv run --project /tmp/ple --directory /tmp/ple \
+                python -m kit artifacts "$GITHUB_WORKSPACE" --from "$d"
+              IMPORTED=$((IMPORTED + 1))
+            fi
+          done
+          echo "Imported shards: $IMPORTED"
+          if [ "$IMPORTED" -eq 0 ]; then
+            echo "No shard artifacts found; skipping commit."
+            exit 0
+          fi
+          uv run --project /tmp/ple --directory /tmp/ple \
+            python -m kit artifacts "$GITHUB_WORKSPACE" || true
+
+      - name: Commit and push merged artifacts if changed
+        run: |
+          if [ -d artifacts ]; then
+            git config user.name "Lucas-FManager"
+            git config user.email "pkiphone.anhluong@gmail.com"
+            git add -f artifacts
+            if ! git diff --cached --quiet; then
+              git commit -m "Add evaluated 29-task dev-set artifacts via eval/run.py"
+              git push origin HEAD:main
+            else
+              echo "No artifact changes to commit."
+            fi
+          fi
