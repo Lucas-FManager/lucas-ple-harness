@@ -1,31 +1,11 @@
-# Copyright 2026 Lucas-FManager
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
+# SPDX-License-Identifier: Apache-2.0
 """WebSocket server entrypoint for Physical-Engineering's Last Exam."""
-
 from __future__ import annotations
-
 from pathlib import Path
 from typing import Any
-
-import yaml
-
-import harness
-import taskbridge
+import yaml, harness, taskbridge
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "submission.yaml"
-
 
 def load_submission_config(path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
     """Load and validate submission.yaml configuration."""
@@ -34,16 +14,10 @@ def load_submission_config(path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
         raise ValueError(f"Expected mapping in {path}, got {type(data).__name__}")
     return data
 
-
 def healthcheck() -> dict[str, str]:
     """Return service readiness metadata."""
     cfg = load_submission_config()
-    return {
-        "status": "ok",
-        "name": str(cfg.get("name", "")),
-        "model_api": str(cfg.get("model_api", "")),
-    }
-
+    return {"status": "ok", "name": str(cfg.get("name", "")), "model_api": str(cfg.get("model_api", ""))}
 
 if __name__ == "__main__":
     taskbridge.run(harness.solve)
