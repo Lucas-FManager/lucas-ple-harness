@@ -675,3 +675,76 @@ def test_stream_chat_completion_preserves_extra_content_thought_signature() -> N
             }
 
     asyncio.run(_run())
+
+
+def test_binary_file_guards_allow_ifc_and_block_zip_xlsx(tmp_path: Path) -> None:
+    """Text formats like .ifc work in write_file/read_file; binary .zip/.xlsx are guarded."""
+
+    class _MockSession:
+        def __init__(self) -> None:
+            self.writes: list[tuple[str, str, bool]] = []
+            self.files: dict[str, bytes] = {
+                "/app/out.zip": b"PK\x03\x04binary-zip-payload",
+                "/app/model.ifc": b"ISO-10303-21;\nHEADER;\nENDSEC;\n",
+            }
+
+        async def write_file(self, path: str, content: str, append: bool = False) -> int:
+            self.writes.append((path, content, append))
+            data = content.encode("utf-8")
+            self.files[path] = data
+            return len(data)
+
+        async def read_file(self, path: str) -> bytes:
+            return self.files[path]
+
+    async def _run() -> None:
+        sess = _MockSession()
+
+        ifc_write = await harness.run_tool_call(
+            sess,  # type: ignore[arg-type]
+            {
+                "name": "write_file",
+                "arguments": json.dumps({"path": "/app/model.ifc", "content": "ISO-10303-21;\n"}),
+            },
+            {},
+        )
+        assert ifc_write.startswith("wrote ")
+        assert len(sess.writes) == 1
+
+        zip_write = await harness.run_tool_call(
+            sess,  # type: ignore[arg-type]
+            {
+                "name": "write_file",
+                "arguments": json.dumps({"path": "/app/submission.zip", "content": ""}),
+            },
+            {},
+        )
+        assert "error: write_file supports UTF-8 text only" in zip_write
+        assert len(sess.writes) == 1
+
+        xlsx_write = await harness.run_tool_call(
+            sess,  # type: ignore[arg-type]
+            {
+                "name": "write_file",
+                "arguments": json.dumps({"path": "/app/calc.xlsx", "content": "bad"}),
+            },
+            {},
+        )
+        assert "error: write_file supports UTF-8 text only" in xlsx_write
+        assert len(sess.writes) == 1
+
+        zip_read = await harness.run_tool_call(
+            sess,  # type: ignore[arg-type]
+            {"name": "read_file", "arguments": json.dumps({"path": "/app/out.zip"})},
+            {},
+        )
+        assert "is a binary file" in zip_read
+
+        ifc_read = await harness.run_tool_call(
+            sess,  # type: ignore[arg-type]
+            {"name": "read_file", "arguments": json.dumps({"path": "/app/model.ifc"})},
+            {},
+        )
+        assert "ISO-10303-21;" in ifc_read
+
+    asyncio.run(_run())

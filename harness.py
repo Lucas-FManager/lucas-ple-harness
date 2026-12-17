@@ -165,6 +165,12 @@ def _tool_def(name: str, description: str, properties: dict[str, Any], required:
     }
 
 
+BINARY_CONTAINER_EXTS: frozenset[str] = frozenset({
+    ".zip", ".xlsx", ".xls", ".docx", ".pptx", ".pdf",
+    ".png", ".jpg", ".jpeg", ".parquet", ".gz", ".tar", ".tgz", ".7z",
+})
+
+
 BASE_TOOLS: list[dict[str, Any]] = [
     _tool_def(
         "bash_exec",
@@ -183,7 +189,7 @@ BASE_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_def(
         "write_file",
-        "Create, overwrite, or append a UTF-8 file in the task container (creates parent directories).",
+        "Create, overwrite, or append a UTF-8 text file in the task container (creates parent directories). Do NOT use for binary archives/documents (.zip, .xlsx, .docx, .pdf); generate binary files via python3 in bash_exec.",
         {
             "path": {"type": "string", "description": "Destination file path."},
             "content": {"type": "string", "description": "UTF-8 text content."},
@@ -689,16 +695,30 @@ async def run_tool_call(
             return clip_text(f"exit code {res['exit_code']}\n{res['output']}{trunc}{timed}")
 
         if name == "read_file":
-            raw = await session.read_file(str(args["path"]))
+            path_str = str(args["path"])
+            ext = os.path.splitext(path_str.strip())[1].lower()
+            raw = await session.read_file(path_str)
+            if ext in BINARY_CONTAINER_EXTS or raw[:4] in (b"PK\x03\x04", b"%PDF", b"\x89PNG") or b"\x00" in raw[:4096]:
+                return (
+                    f"error: {path_str} is a binary file ({len(raw)} bytes); "
+                    "inspect it using python3 in bash_exec (e.g. zipfile, openpyxl, docx, pypdf/fitz) instead of read_file"
+                )
             return clip_text(raw.decode("utf-8", errors="replace"))
 
         if name == "write_file":
+            path_str = str(args["path"])
+            ext = os.path.splitext(path_str.strip())[1].lower()
+            if ext in BINARY_CONTAINER_EXTS:
+                return (
+                    f"error: write_file supports UTF-8 text only and refuses binary {ext} target ({path_str}); "
+                    f"create or modify {ext} files via python3 in bash_exec (e.g. zipfile, openpyxl, docx, reportlab)"
+                )
             nbytes = await session.write_file(
-                str(args["path"]),
+                path_str,
                 str(args["content"]),
                 append=bool(args.get("append", False)),
             )
-            return f"wrote {nbytes} bytes to {args['path']}"
+            return f"wrote {nbytes} bytes to {path_str}"
 
         if name == "mcp_call":
             srv = str(args["server"])
