@@ -1,33 +1,33 @@
 {
   "format": 1,
   "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-  "created": "2026-12-17T21:54:40Z",
+  "created": "2026-12-18T11:14:45Z",
   "harness": {
     "name": "lucas-ple-harness",
     "model_api": "google-cloud/claude-opus-5-5",
-    "tree": "29df271ea06d532d54a78a4a2a68354000614006e654a3db998d2d35c129b011",
+    "tree": "3623d025b3d064026182347f354f571e95bbdc5fc06f9c73d4cfd3de5b393e93",
     "files": {
       ".github/scripts/ple_gemini_proxy.py": "100644 507a41079fb7408a533e5f60cea5e5f626bcdecc",
-      ".github/workflows/ci.yml": "100644 6d25de981570756c3bad1381c0c857d29ab52b0b",
+      ".github/workflows/ci.yml": "100644 de1a981b42ddd616f3f530191c68d1824096ddbb",
       ".github/workflows/ple_eval.yml": "100644 3a0c30b867a42d7379f1d1203443ce585eea0c0b",
       ".gitignore": "100644 8cf571058b1f6b0a240dc16bc0c09595022d72ac",
       "LICENSE": "100644 d33f9cc4c72b09c77732608de7f9dffc0b120dcc",
       "README.md": "100644 ab9949b47eaf0242e6d5b9f132b1c9a203725db2",
       "benchmarks/bench_100x.py": "100644 9d617e37a19c6845bac79c6bd64c1c11a14f52f2",
-      "docs/INVARIANTS_AND_PROOFS.md": "100644 c246ba099b26ba36bee89a321e83b63e14636928",
+      "docs/INVARIANTS_AND_PROOFS.md": "100644 06d244863f81c966b48168213f0fa11a7d587d27",
       "fast_verify.py": "100644 a091d3043c874794c8d9d0c803e99e4036fb953a",
-      "harness.py": "100644 a7bf57e7046f02e0f9e5fe58162767efd0d428d3",
+      "harness.py": "100644 3af400bec9e16642aac25ff876d2c8bcee416e19",
       "pyproject.toml": "100644 5063b9cac6e384e6bd7662364eccbd7d32b047ae",
       "requirements.txt": "100644 2c7887a9e4ff0346f6b3d4d53e9a40386d83bf66",
       "serve.py": "100644 488ec3497ad4a059d0504a1ac6a99f8346a37dba",
       "submission.yaml": "100644 82e341b317906e633823b4ed539054be40edc253",
       "taskbridge.py": "100644 8dd0717b553ba785c4f5e30fd7de7281ba4819b0",
-      "tests/test_bug_properties.py": "100644 3e4c1c809c8c8de6f2efa52bdaab51825e9ce85a",
+      "tests/test_bug_properties.py": "100644 e3ba95fa3cb8f3b285155e03cf8fe8150444b178",
       "tests/test_harness.py": "100644 e2c59d0f781fab0a9a68fb8ee25508d5e69fcff5",
-      "tests/test_invariants.py": "100644 7d65cd542fa85769fded11dd7324fa149009b450",
+      "tests/test_invariants.py": "100644 a8a2090dcd9d3cacb15911072c92513cde3bfe3b",
       "tests/test_scaffold.py": "100644 b78b66eabb26376517b7475790e1314fb24091db"
     },
-    "commit": "e6441a8e0861b487fc71f22ae34d55793fcbe09d",
+    "commit": "29817fd78c5269b762b741cab44f7384884eee19",
     "dirty": false
   },
   "tasks": {
@@ -223,18 +223,6 @@
       "files": {
         "app/files/dc_model__hall_seed005_d100__mep_routing/output/solution.py": "b0c9b7fb9ceaaa14e2b53997891819c7c380c72e"
       },
-      "final_message": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
-      "deleted": [],
-      "skipped": []
-    },
-    "eor-review-corrections": {
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-      "run": "ple_run",
-      "trial": "eor-review-corrections__Wu4vden",
-      "ended": "harness: NonZeroAgentExitCodeError",
-      "reward": 0.0,
-      "tree": "186bb71c42f128ffec5a338acf7b4834a68aad9517aeb88b2bdefc76ec1cba0c",
-      "files": {},
       "final_message": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
       "deleted": [],
       "skipped": []
@@ -587,30 +575,6 @@
       "deleted": [],
       "skipped": []
     },
-    "engineers-estimate-check": {
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-      "run": "ple_run",
-      "trial": "engineers-estimate-check__aNBW9aE",
-      "ended": "harness: NonZeroAgentExitCodeError",
-      "reward": 0.0,
-      "tree": "29df271ea06d532d54a78a4a2a68354000614006e654a3db998d2d35c129b011",
-      "files": {},
-      "final_message": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
-      "deleted": [],
-      "skipped": []
-    },
-    "solar-supplemental-review": {
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-      "run": "ple_run",
-      "trial": "solar-supplemental-review__HRkgFbJ",
-      "ended": "harness: NonZeroAgentExitCodeError",
-      "reward": 0.0,
-      "tree": "29df271ea06d532d54a78a4a2a68354000614006e654a3db998d2d35c129b011",
-      "files": {},
-      "final_message": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
-      "deleted": [],
-      "skipped": []
-    },
     "solar-witness-test-package": {
       "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "run": "ple_run",
@@ -841,18 +805,6 @@
       "deleted": [],
       "skipped": []
     },
-    "footing-settlement-verification": {
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-      "run": "ple_run",
-      "trial": "footing-settlement-verification__URKsLHH",
-      "ended": "harness: NonZeroAgentExitCodeError",
-      "reward": 0.0,
-      "tree": "29df271ea06d532d54a78a4a2a68354000614006e654a3db998d2d35c129b011",
-      "files": {},
-      "final_message": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
-      "deleted": [],
-      "skipped": []
-    },
     "fill-compaction-acceptance": {
       "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "run": "ple_run",
@@ -926,14 +878,74 @@
       "skipped": []
     },
     "les-mesh-resolution": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "run": "ple_run",
       "trial": "les-mesh-resolution__eU4FBSV",
       "ended": "harness: NonZeroAgentExitCodeError",
       "reward": 0.0,
       "tree": "29df271ea06d532d54a78a4a2a68354000614006e654a3db998d2d35c129b011",
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "files": {},
       "final_message": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "deleted": [],
+      "skipped": []
+    },
+    "eor-review-corrections": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "run": "ple_run",
+      "trial": "eor-review-corrections__kfmiQKj",
+      "ended": "ok",
+      "reward": 0.075686,
+      "tree": "3623d025b3d064026182347f354f571e95bbdc5fc06f9c73d4cfd3de5b393e93",
+      "files": {
+        "filesystem/dc_structural__eor_revision__blind/output/submission.zip": "7a4afdf876a9df8e4c3b0d2e356fce85f2aeeefe"
+      },
+      "final_message": "5247087bd2bce4da1d8e0f3028ed7c19292beb66",
+      "deleted": [],
+      "skipped": []
+    },
+    "footing-settlement-verification": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "run": "ple_run",
+      "trial": "footing-settlement-verification__D8cJvEY",
+      "ended": "ok",
+      "reward": 0.096774,
+      "tree": "3623d025b3d064026182347f354f571e95bbdc5fc06f9c73d4cfd3de5b393e93",
+      "files": {
+        "filesystem/Thelbridge_Verification_Memo_Item051_BlockC.docx": "12589cb637ba8b47af83fc3a48f288a81ae8069a"
+      },
+      "final_message": "b086cdc10426d70b6228f9e4e77343bdb7d0ef51",
+      "deleted": [],
+      "skipped": []
+    },
+    "engineers-estimate-check": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "run": "ple_run",
+      "trial": "engineers-estimate-check__xaBvFeC",
+      "ended": "ok",
+      "reward": 0.043478,
+      "tree": "3623d025b3d064026182347f354f571e95bbdc5fc06f9c73d4cfd3de5b393e93",
+      "files": {
+        "filesystem/Correspondence/Client/Memo_to_Callaway_2026-10-31.docx": "304850b855f726c7698d8dfb86820cf73e1e1656",
+        "filesystem/Correspondence/Client/test.docx": "f0c455451431983b4574eb4a3e9e9b4520a06360"
+      },
+      "final_message": "60c991ccc174da1fb839a9d17caec48447d1851d",
+      "deleted": [],
+      "skipped": []
+    },
+    "solar-supplemental-review": {
+      "run": "ple_run",
+      "trial": "solar-supplemental-review__nnpRjX2",
+      "ended": "ok",
+      "reward": 0.0,
+      "tree": "3623d025b3d064026182347f354f571e95bbdc5fc06f9c73d4cfd3de5b393e93",
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "files": {
+        "filesystem/Studies/Bramwick_Commons_Screening_Memo.docx": "2140665ca43ad6d3dd9f0f8d5c5c7beafe5a461b",
+        "filesystem/Studies/test.docx": "9f58d0c54b6eb76456a00109b9448e1d5c963289",
+        "filesystem/Studies/test_table.docx": "b7e5e018a001208c3bcea8a47e5636718b079281",
+        "filesystem/generate_memo.py": "e734fd780cf231f8ddc443a19f4dc1c9f99a960d"
+      },
+      "final_message": "486a918ba88aec56d57d37001318d892bf1c3eef",
       "deleted": [],
       "skipped": []
     }
