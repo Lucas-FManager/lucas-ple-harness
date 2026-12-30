@@ -13,7 +13,16 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_required_submission_files_exist() -> None:
-    for rel in ("LICENSE", "README.md", "submission.yaml", "requirements.txt", "taskbridge.py", "serve.py", "harness.py"):
+    for rel in (
+        "LICENSE",
+        "README.md",
+        "submission.yaml",
+        "requirements.txt",
+        "taskbridge.py",
+        "serve.py",
+        "harness.py",
+        "symbolic_physics_engine.py",
+    ):
         assert (REPO_ROOT / rel).exists(), f"Missing required path: {rel}"
 
 

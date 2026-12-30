@@ -3,7 +3,7 @@
 from __future__ import annotations
 import asyncio, json, os, random, re, shlex
 from typing import Any
-import anyio, openai, taskbridge
+import anyio, openai, symbolic_physics_engine as spe, taskbridge
 
 PLAN_SHARE, GATE_SHARE, FULL_TASK_MIN_SEC, MIN_STEP_SEC, WRAP_UP_SEC = 0.10, 0.15, 900.0, 60.0, 240.0
 MAX_FIX_ROUNDS, RESULT_CHARS, CUT_KEEP, DEFAULT_COMPACT_TOKENS, KEEP_RECENT_GROUPS, MAX_NUDGES = 2, 20_000, 1_200, 90_000, 3, 3
@@ -15,12 +15,13 @@ WRAP_UP_MSG = {"role": "user", "content": "Time budget for this phase is reached
 SYSTEM_CONTRACT = (
     "You are a principal physical-engineering solver operating inside an isolated Linux container (no internet access). "
     "Tools act starting at `{workdir}`. Metric: `s = 0.4 * p + 0.6 * G * O'` (G=1 iff ALL hard rules hold; O'=optimality).\n"
-    "Rules: 1) Inspect container inputs (.ifc/.xlsx/.docx/.pdf/.py/.eml/.zip) & MCP servers; resolve superseded revisions (Rev C > B > A). "
-    "2) Lock units, codes, and exact deliverable paths before writing. 3) Compute ALL math via Python in container. "
-    "4) Write exact requested formats/paths with zero NaNs/placeholders and no stray files."
+    "Rules: 1) Inspect container inputs (.ifc/.xlsx/.docx/.pdf/.py/.eml/.zip) & MCP servers; resolve superseded revisions (Rev C > B > A, RFIs/Addenda). "
+    "2) Lock units, codes, and exact deliverable paths before writing. 3) Compute ALL math via Python in container and audit critical equations/designs with `verify_physics` "
+    "(Buckingham-Pi `dimensional_eq` + 2.54x/25.4x/12x/1000x/sqrt(3) scale-slip checks, `aisc360_beam`, `nec_feeder`, `hydraulic_loop`, `mep_3d_clash`, `pareto_consensus`). "
+    "4) Write exact requested formats/paths with evaluated `.xlsx` values (no uncached formulas or #REF!/#DIV/0!/#VALUE!), complete clash-free `.ifc` models, zero NaNs/placeholders, and no stray files."
 )
-PLANNER_PROMPT = "Phase 1 (Workspace, MCP & Deliverable Contract — READ-ONLY): Inspect workspace & MCP tools, parse inputs, resolve revisions, and output a contract listing: 1) exact deliverable paths & formats, 2) codes/units/resolutions, 3) G=1 constraints & O' objective, 4) Python solver/verification plan. Do NOT modify or create deliverables."
-VERIFIER_PROMPT = "Phase 3 (Independent `G=1` Gate & `O'->1` Auditor — READ-ONLY): Independently inspect every deliverable on disk via `bash_exec`/`read_file` (recompute checks in memory via `python3 -c` WITHOUT creating/modifying files in `{workdir}`). Reply `PASS` if every hard constraint holds (`G=1`) and deliverables are complete, else a numbered list of concrete gaps."
+PLANNER_PROMPT = "Phase 1 (Workspace, MCP & Deliverable Contract — READ-ONLY): Inspect workspace & MCP tools, parse inputs, resolve revisions, and output a contract listing: 1) exact deliverable paths & formats, 2) codes/units/resolutions (watch 2.54x in-cm, 12x ft-in, 1000x m-mm, 75C lug caps, RFI ambient/soil overrides), 3) G=1 constraints & O' objective, 4) Python solver & `verify_physics` verification plan. Do NOT modify or create deliverables."
+VERIFIER_PROMPT = "Phase 3 (Independent `G=1` Gate & `O'->1` Auditor — READ-ONLY): Independently inspect every deliverable on disk via `bash_exec`/`read_file`/`verify_physics` (recompute checks in memory via `python3 -c` or `verify_physics` WITHOUT creating/modifying files in `{workdir}`, checking Buckingham-Pi units, code DCR<=1.0, 3D IFC/MEP clashes, and evaluated `.xlsx` values). Reply `PASS` if every hard constraint holds (`G=1`) and deliverables are complete, else a numbered list of concrete gaps."
 BINARY_CONTAINER_EXTS: frozenset[str] = frozenset({".zip", ".xlsx", ".xls", ".docx", ".pptx", ".pdf", ".png", ".jpg", ".jpeg", ".parquet", ".gz", ".tar", ".tgz", ".7z"})
 
 class StreamIncompleteError(RuntimeError):
@@ -44,15 +45,26 @@ def build_openai_client() -> openai.AsyncOpenAI:
 def _tool_def(name: str, description: str, properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
     return {"type": "function", "function": {"name": name, "description": description, "parameters": {"type": "object", "properties": properties, "required": required}}}
 
+VERIFY_PHYSICS_TOOL: dict[str, Any] = _tool_def(
+    "verify_physics",
+    "Run deterministic neuro-symbolic engineering checks (read-only): Buckingham-Pi [L,M,T,Theta,I] dimensional homogeneity & 2.54x/25.4x/12x/1000x/sqrt(3) scale-slip diagnostics (`dimensional_eq`), closed-form `aisc360_beam`, `nec_feeder` (Neher-McGrath + 75C lug cap), `hydraulic_loop` (Darcy-Weisbach), `mep_3d_clash` (3D AABB clash & 2500mm entry portal check), `pareto_consensus` candidate selector, or `audit_deliverable` container file byte audit.",
+    {
+        "mode": {"type": "string", "description": "One of: dimensional_eq, aisc360_beam, nec_feeder, hydraulic_loop, mep_3d_clash, pareto_consensus, audit_deliverable."},
+        "payload": {"type": "object", "description": "JSON object of parameters for the chosen verification mode.", "additionalProperties": True},
+        "payload_json": {"type": "string", "description": "Optional JSON-encoded object string (alternative to `payload`)."},
+    },
+    ["mode"],
+)
 BASE_TOOLS: list[dict[str, Any]] = [
     _tool_def("bash_exec", "Run a bash command inside the task container starting in workdir (max 600s). Use python3 -c for verification without leaving stray files.", {"command": {"type": "string", "description": "Bash command to execute."}, "timeout_sec": {"type": "integer", "description": "Timeout in seconds (1-600)."}}, ["command"]),
     _tool_def("read_file", "Read a text file from the task container (middle-clipped past 20k chars).", {"path": {"type": "string", "description": "File path inside the task container."}}, ["path"]),
     _tool_def("write_file", "Create, overwrite, or append a UTF-8 text file in the task container (creates parent directories). Do NOT use for binary archives/documents (.zip, .xlsx, .docx, .pdf); generate binary files via python3 in bash_exec.", {"path": {"type": "string", "description": "Destination file path."}, "content": {"type": "string", "description": "UTF-8 text content."}, "append": {"type": "boolean", "description": "Append instead of overwrite."}}, ["path", "content"]),
+    VERIFY_PHYSICS_TOOL,
 ]
 MCP_CALL_TOOL: dict[str, Any] = _tool_def("mcp_call", "Call a tool on one of the task container's declared MCP servers.", {"server": {"type": "string", "description": "MCP server name from the Phase 1 catalog."}, "tool": {"type": "string", "description": "Exact MCP tool name."}, "arguments": {"type": "object", "description": "JSON object of tool arguments.", "additionalProperties": True}}, ["server", "tool"])
 
 def select_tools(*, has_mcp: bool, read_only: bool) -> list[dict[str, Any]]:
-    tools = [BASE_TOOLS[0], BASE_TOOLS[1]] if read_only else list(BASE_TOOLS)
+    tools = [t for t in BASE_TOOLS if not (read_only and t["function"]["name"] == "write_file")]
     return tools + [MCP_CALL_TOOL] if has_mcp else tools
 
 def sanitize_request_kwargs(kwargs: dict[str, Any], model_name: str) -> dict[str, Any]:
@@ -300,6 +312,20 @@ async def run_tool_call(session: taskbridge.Session, fn: dict[str, Any], mcp_cli
             if (ext := os.path.splitext(path_str.strip())[1].lower()) in BINARY_CONTAINER_EXTS:
                 return f"error: write_file supports UTF-8 text only and refuses binary {ext} target ({path_str}); create or modify {ext} files via python3 in bash_exec (e.g. zipfile, openpyxl, docx, reportlab)"
             return f"wrote {await session.write_file(path_str, str(args['content']), append=bool(args.get('append', False)))} bytes to {path_str}"
+        if name == "verify_physics":
+            mode = str(args.get("mode") or "dimensional_eq").strip()
+            raw_p = args["payload"] if args.get("payload") is not None else args.get("payload_json", "{}")
+            pld = raw_p if isinstance(raw_p, dict) else json.loads(str(raw_p))
+            if not isinstance(pld, dict): return "error: verify_physics `payload` must decode to a JSON object"
+            if mode == "audit_deliverable":
+                paths = pld.get("paths") or ([pld["path"]] if pld.get("path") else [])
+                if not isinstance(paths, list) or not paths: return "error: audit_deliverable requires non-empty `paths` list"
+                defects: list[str] = []
+                for tp in paths[:32]:
+                    try: defects.extend(spe.audit_deliverable_bytes(str(tp), await session.read_file(str(tp))))
+                    except Exception as exc: defects.append(f"{tp}: unreadable deliverable ({exc})")
+                return clip_text(json.dumps({"passed": not defects, "gate_G": 1 if not defects else 0, "files_checked": min(len(paths), 32), "defects": defects}, ensure_ascii=False))
+            return clip_text(json.dumps(spe.dispatch_verify_physics(mode, pld), ensure_ascii=False))
         if name == "mcp_call":
             srv, tool_args = str(args["server"]), args.get("arguments") or {}
             if not isinstance(tool_args, dict): return "error: mcp_call `arguments` must be an object"
@@ -357,10 +383,105 @@ async def phase1_recon_and_mcp(session: taskbridge.Session) -> tuple[str, dict[s
     return brief, mcp_clients, candidates
 
 async def run_deterministic_gate(session: taskbridge.Session, candidates: list[str]) -> tuple[bool, str]:
-    """Phase 3a: Read-only in-container deliverable & placeholder check."""
+    """Phase 3a: Zero-footprint read-only container deliverable, OOXML formula, IFC 3D clash & placeholder audit."""
     check_py = (
-        f"import ast, json, os, pathlib, re, zipfile\ncandidates = {json.dumps(candidates)}\n"
+        f"import ast, csv, io, json, os, pathlib, re, xml.etree.ElementTree as ET, zipfile\ncandidates = {json.dumps(candidates)}\n"
         "ph_re = re.compile(r'\\b(TBD|TODO|FIXME|XXX)\\b|<INSERT[^>]*>', re.I)\n"
+        "err_toks = {'#REF!','#DIV/0!','#VALUE!','#NAME?','#N/A','#NUM!','#NULL!'}\n"
+        "def bad_const(t): raise ValueError(f'non-finite JSON constant {t}')\n"
+        "def stub_py(tr):\n"
+        "   b = list(tr.body)\n"
+        "   if b and isinstance(b[0], ast.Expr) and isinstance(b[0].value, ast.Constant) and isinstance(b[0].value.value, str): b = b[1:]\n"
+        "   return not b or all(isinstance(s, ast.Pass) or (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and s.value.value is Ellipsis) for s in b)\n"
+        "def ifc_3d_audit(txt):\n"
+        "  try:\n    import ifcopenshell, ifcopenshell.geom, numpy as np\n    f = ifcopenshell.file.from_string(txt)\n"
+        "    s = ifcopenshell.geom.settings(); s.set(s.USE_WORLD_COORDS, True); boxes, seen = [], set()\n"
+        "    for el in f.by_type('IfcFlowSegment'):\n"
+        "      gid = getattr(el, 'GlobalId', None) or str(el.id())\n      if gid in seen or not el.Representation: continue\n      seen.add(gid)\n"
+        "      try:\n        v = np.asarray(ifcopenshell.geom.create_shape(s, el).geometry.verts, dtype=float).reshape(-1, 3)\n"
+        "        if len(v): boxes.append((gid, el.Name or gid, v.min(axis=0), v.max(axis=0)))\n      except Exception: pass\n"
+        "    cl, sh = [], []\n"
+        "    for i in range(len(boxes)):\n      ga, na, la, ha = boxes[i]\n      for j in range(i+1, len(boxes)):\n        gb, nb, lb, hb = boxes[j]\n"
+        "        if ga == gb: continue\n"
+        "        if all(la[k]+0.0021 < hb[k] and ha[k]-0.0021 > lb[k] for k in range(3)): cl.append(f'{na}x{nb}')\n"
+        "        elif all(la[k]+0.0002 < hb[k] and ha[k]-0.0002 > lb[k] for k in range(3)): sh.append(f'{na}x{nb}')\n"
+        "    if cl: return f'IFC 3D AABB clash (>2mm): {cl[:4]}'\n"
+        "    if sh: return f'IFC shallow overlap (>0.2mm): {sh[:4]}'\n"
+        "    mx = max((max(abs(la[0]),abs(la[1]),abs(ha[0]),abs(ha[1])) for _,_,la,ha in boxes), default=0.0)\n"
+        "    us = [getattr(u,'Prefix',None) for u in f.by_type('IfcSIUnit') if getattr(u,'UnitType',None)=='LENGTHUNIT']\n"
+        "    if boxes and us == ['MILLI'] and 0.0 < mx < 25.0: return f'IFC unit-scale slip (metre coords max={mx:.2f} under MILLI)'\n"
+        "    if boxes and us == [None] and mx > 500.0: return f'IFC unit-scale slip (mm coords max={mx:.1f} under metre)'\n"
+        "  except Exception: pass\n  return ''\n"
+        "def audit_bytes(lbl, data, depth=0):\n"
+        "  if not data: return 'empty file'\n"
+        "  suf = os.path.splitext(lbl.rsplit('!',1)[-1])[1].lower()\n"
+        "  if suf == '.zip':\n"
+        "    with zipfile.ZipFile(io.BytesIO(data)) as zf:\n"
+        "      bad, ents = zf.testzip(), [i for i in zf.infolist() if not i.is_dir()]\n"
+        "      if bad is not None or not ents: return f'bad zip member {bad}' if bad else 'empty zip archive'\n"
+        "      if depth < 2:\n"
+        "        tot = 0\n"
+        "        for inf in ents[:96]:\n"
+        "          if inf.file_size > (16<<20) or tot + inf.file_size > (64<<20): continue\n"
+        "          ib = zf.read(inf.filename); tot += len(ib); sub = audit_bytes(f'{lbl}!{inf.filename}', ib, depth+1)\n"
+        "          if sub: return f'{inf.filename}: {sub}'\n"
+        "  elif suf in ('.xlsx', '.xlsm'):\n"
+        "    with zipfile.ZipFile(io.BytesIO(data)) as xz:\n"
+        "      if (bad := xz.testzip()) is not None: return f'bad zip member {bad}'\n"
+        "      nms = set(xz.namelist())\n      if 'xl/workbook.xml' not in nms: return 'missing xl/workbook.xml'\n"
+        "      ss = []\n"
+        "      if 'xl/sharedStrings.xml' in nms:\n"
+        "        for si in ET.fromstring(xz.read('xl/sharedStrings.xml')):\n"
+        "          if si.tag.rsplit('}',1)[-1] == 'si': ss.append(''.join((t.text or '') for t in si.iter() if t.tag.rsplit('}',1)[-1]=='t'))\n"
+        "      for nm in sorted(nms):\n"
+        "        if not (nm.startswith('xl/worksheets/') and nm.endswith('.xml')): continue\n"
+        "        for c in ET.fromstring(xz.read(nm)).iter():\n"
+        "          if c.tag.rsplit('}',1)[-1] != 'c': continue\n"
+        "          ct, ref, hf, hv, vt = c.attrib.get('t',''), c.attrib.get('r','?'), False, False, ''\n"
+        "          if ct == 'e': return f'Excel formula error in {nm} {ref}'\n"
+        "          for ch in c:\n"
+        "            tg = ch.tag.rsplit('}',1)[-1]\n"
+        "            if tg == 'f' and ((ch.text or '').strip() or ch.attrib.get('t')=='shared'): hf = True\n"
+        "            elif tg == 'v' and ch.text is not None:\n"
+        "              rv = ch.text.strip(); hv = hv or bool(rv)\n"
+        "              vt = (ss[int(rv)].strip() if ct=='s' and rv.isdigit() and int(rv)<len(ss) else rv)\n"
+        "            elif tg == 'is': vt = ''.join((t.text or '') for t in ch.iter() if t.tag.rsplit('}',1)[-1]=='t').strip(); hv = hv or bool(vt)\n"
+        "          if vt in err_toks or vt in ('None','NaN','nan'): return f'Excel error/null {vt} in {nm} {ref}'\n"
+        "          if hf and not hv: return f'uncached Excel formula in {nm} {ref} (openpyxl data_only=True reads None)'\n"
+        "  elif suf == '.docx':\n"
+        "    with zipfile.ZipFile(io.BytesIO(data)) as dz:\n"
+        "      if (bad := dz.testzip()) is not None: return f'bad zip member {bad}'\n"
+        "      if 'word/document.xml' not in dz.namelist(): return 'missing word/document.xml'\n"
+        "      dt = ''.join((t.text or '') for t in ET.fromstring(dz.read('word/document.xml')).iter() if t.tag.rsplit('}',1)[-1]=='t').strip()\n"
+        "      if len(dt) < 10: return 'empty Word document body'\n"
+        "      if ph_re.search(dt[:200000]): return 'contains placeholder token'\n"
+        "  elif suf == '.pptx':\n"
+        "    with zipfile.ZipFile(io.BytesIO(data)) as pz:\n"
+        "      if (bad := pz.testzip()) is not None: return f'bad zip member {bad}'\n"
+        "  elif suf == '.py':\n"
+        "    if stub_py(ast.parse(data.decode('utf-8'))): return 'Python deliverable is empty/pass stub'\n"
+        "  elif suf == '.json':\n"
+        "    tx = data.decode('utf-8'); json.loads(tx, parse_constant=bad_const)\n"
+        "    if ph_re.search(tx[:200000]): return 'contains placeholder token'\n"
+        "  elif suf == '.pdf':\n"
+        "    if not data[:5].startswith(b'%PDF-'): return 'invalid PDF header'\n"
+        "  elif suf == '.ifc':\n"
+        "    tx = data.decode('utf-8', errors='replace')\n"
+        "    if 'ISO-10303-21' not in tx[:512]: return 'missing ISO-10303-21 IFC header'\n"
+        "    if 'END-ISO-10303-21' not in tx[-2048:]: return 'missing END-ISO-10303-21 IFC footer'\n"
+        "    if 'IFCPROJECT(' not in tx.upper(): return 'IFC missing IFCPROJECT root entity'\n"
+        "    if ph_re.search(tx[:200000]): return 'contains placeholder token'\n"
+        "    if (ic := ifc_3d_audit(tx)): return ic\n"
+        "  elif suf == '.csv':\n"
+        "    tx = data.decode('utf-8'); rows = list(csv.reader(io.StringIO(tx)))\n"
+        "    if not any(any(c.strip() for c in r) for r in rows): return 'empty CSV'\n"
+        "    for r in rows:\n"
+        "      for c in r:\n"
+        "        if c.strip() in err_toks or c.strip() in ('NaN','Infinity','-Infinity'): return f'CSV error token {c.strip()}'\n"
+        "    if ph_re.search(tx[:200000]): return 'contains placeholder token'\n"
+        "  elif suf in ('.txt', '.md', '.yaml', '.yml'):\n"
+        "    if ph_re.search(data.decode('utf-8', errors='replace')[:200000]): return 'contains placeholder token'\n"
+        "  return ''\n"
         "ex_names = {pathlib.Path(c).name for c in candidates if not c.endswith('/') and pathlib.Path(c).exists()}\n"
         "results, hard_ok, existing_files = [], True, 0\nfor raw in candidates:\n  p = pathlib.Path(raw)\n"
         "  if not p.exists():\n    if raw.endswith('/'): continue\n    alt = p.name in ex_names\n"
@@ -368,20 +489,18 @@ async def run_deterministic_gate(session: taskbridge.Session, candidates: list[s
         "  if p.is_dir():\n    cnt = sum(len(fs) for _, _, fs in os.walk(p)); results.append({'path': raw, 'exists': True, 'dir_files': cnt, 'ok': cnt > 0})\n"
         "    if cnt == 0: hard_ok = False\n    continue\n"
         "  existing_files += 1; sz = p.stat().st_size; item = {'path': raw, 'exists': True, 'size': sz, 'ok': sz > 0}\n"
-        "  if sz == 0: item['issue'] = 'empty file'; hard_ok = False\n  suf = p.suffix.lower()\n  try:\n"
-        "    if suf in ('.zip', '.docx', '.xlsx', '.pptx'):\n      with zipfile.ZipFile(p) as zf:\n"
-        "        bad, nmem = zf.testzip(), len(zf.namelist())\n        if suf == '.zip': item['zip_members'] = nmem\n"
-        "        if bad is not None or (suf == '.zip' and nmem == 0): item['ok'] = False; item['issue'] = f'bad zip member {bad}'; hard_ok = False\n"
-        "    elif suf == '.py': ast.parse(p.read_text(encoding='utf-8'))\n    elif suf == '.json': json.loads(p.read_text(encoding='utf-8'))\n"
-        "    elif suf == '.pdf' and not p.read_bytes()[:5].startswith(b'%PDF-'): item['ok'] = False; item['issue'] = 'invalid PDF header'; hard_ok = False\n"
-        "    elif suf == '.ifc' and 'ISO-10303-21' not in p.read_text(encoding='utf-8', errors='replace')[:512]: item['ok'] = False; item['issue'] = 'missing ISO-10303-21 IFC header'; hard_ok = False\n"
-        "    if suf in ('.txt', '.md', '.csv', '.json', '.yaml', '.yml') and ph_re.search(p.read_text(encoding='utf-8', errors='replace')[:200000]):\n"
-        "      item['ok'] = False; item['issue'] = 'contains placeholder token'; hard_ok = False\n"
+        "  if sz == 0: item['issue'] = 'empty file'; hard_ok = False; results.append(item); continue\n"
+        "  try:\n"
+        "    if sz <= (64 << 20):\n"
+        "      iss = audit_bytes(raw, p.read_bytes())\n"
+        "      if raw.lower().endswith('.zip'):\n"
+        "        with zipfile.ZipFile(p) as zf: item['zip_members'] = len(zf.namelist())\n"
+        "      if iss: item['ok'] = False; item['issue'] = iss; hard_ok = False\n"
         "  except Exception as exc: item['ok'] = False; item['issue'] = f'{type(exc).__name__}: {exc}'; hard_ok = False\n"
         "  results.append(item)\nprint(json.dumps({'hard_ok': hard_ok, 'existing_files': existing_files, 'checked': results}, indent=2))\n"
     )
     try:
-        out = (await session.exec(f"python3 -c {shlex.quote(check_py)}", timeout_sec=30))["output"].strip()
+        out = (await session.exec(f"python3 -c {shlex.quote(check_py)}", timeout_sec=35))["output"].strip()
         return bool((json.loads(out) if out.startswith("{") else {"hard_ok": True}).get("hard_ok", True)), out
     except Exception as exc:
         return True, f"(deterministic gate check error: {exc})"
